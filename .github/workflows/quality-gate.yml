@@ -1,0 +1,88 @@
+name: quality-gate
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1-5"      # weekday mornings: catches drift in external APIs
+
+concurrency:
+  group: quality-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    name: API (Newman)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Newman
+        run: npm install -g newman newman-reporter-htmlextra
+
+      - name: Run Postman collection
+        run: >
+          newman run api/restful-booker.postman_collection.json
+          -e api/ci.postman_environment.json
+          --env-var "password=${{ secrets.RB_PASSWORD || 'password123' }}"
+          -r cli,htmlextra,junit
+          --reporter-htmlextra-export reports/api.html
+          --reporter-junit-export reports/api.xml
+
+      - name: Upload API report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-report
+          path: reports/
+          if-no-files-found: warn
+
+  ui:
+    name: UI (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: ui-suite
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+        working-directory: ui-suite
+
+      - name: Run Playwright tests
+        run: npx playwright test --project=chromium
+        working-directory: ui-suite
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: ui-suite/playwright-report/
+          if-no-files-found: warn
+
+  gate:
+    name: Quality gate
+    needs: [api, ui]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless both suites passed
+        run: |
+          echo "api: ${{ needs.api.result }}, ui: ${{ needs.ui.result }}"
+          [ "${{ needs.api.result }}" = "success" ] && [ "${{ needs.ui.result }}" = "success" ]
